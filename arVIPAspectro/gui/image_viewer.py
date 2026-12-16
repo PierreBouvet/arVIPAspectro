@@ -1284,9 +1284,9 @@ class ImageViewerWidget(QtWidgets.QWidget):
             centers = 0.5 * (edges[:-1] + edges[1:])
             width = float(edges[1] - edges[0]) * 0.9 if len(edges) >= 2 else 0.01
             w["bar_hist"].setOpts(x=centers, height=counts, width=width)
-            w["med_line"].setPos(med)
+            w["med_line"].setPos(float(med))
             w["med_line"].label.setFormat(f"Median: {med * 1e3:.1f} MHz")
-            w["med_line"].setVisible(np.isfinite(med))
+            w["med_line"].setVisible(bool(np.isfinite(med)))
             w["p_hist"].setTitle(
                 f"HWHM Distribution — Median: {med:.4f} GHz ({med * 1e3:.1f} MHz), IQR: {iqr * 1e3:.1f} MHz",
                 color="#e0e0e0",
