@@ -59,6 +59,7 @@ from .pipeline_panel import PipelineAcquisitionWidget
 from .time_evolution_panel import TimeEvolutionWidget
 from .time_evolution_fit_panel import TimeEvolutionFitWidget
 from .anisotropy_panel import SinglePointAnisotropyWidget
+from .alignment_panel import AlignmentWidget
 
 
 class CollapsibleSection(QtWidgets.QWidget):
@@ -374,6 +375,31 @@ class MainWindow(QtWidgets.QMainWindow):
             peer.sig_session_updated.connect(self.anisotropy_panel.refresh_from_session)
             self.anisotropy_panel.sig_session_updated.connect(peer.refresh_from_session)
         self.tabs_right.addTab(self.anisotropy_panel, "Single Point Anisotropy")
+
+        # Tab: Alignment (collapsible live optical alignment wizards, inserted right after Live preview)
+        self.alignment_panel = AlignmentWidget(
+            camera=self.camera,
+            session=self.pipeline_panel.session,
+            stop_live_callback=self._stop_live_if_running,
+            parent=self,
+        )
+        self.alignment_panel.sig_log.connect(self._append_log_slot)
+        self.alignment_panel.sig_display_frame.connect(self._on_frame_acquired)
+        self.alignment_panel.sig_show_rb_diagnostics.connect(
+            self.image_viewer.show_rb_calibration_diagnostics
+        )
+        self.alignment_panel.sig_update_last_lens_view.connect(
+            self.image_viewer.update_alignment_last_lens_view
+        )
+        self.alignment_panel.sig_camera_updated.connect(self._update_camera_ui)
+        for peer in (
+            self.pipeline_panel,
+            self.time_evolution_panel,
+            self.time_evolution_fit_panel,
+            self.anisotropy_panel,
+        ):
+            peer.sig_session_updated.connect(self.alignment_panel.refresh_from_session)
+        self.tabs_right.insertTab(2, self.alignment_panel, "Alignment")
 
         self.tabs_right.currentChanged.connect(self._on_right_tab_changed)
 
@@ -1107,6 +1133,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._on_toggle_live_preview()
 
     def _stop_live_if_running(self):
+        if hasattr(self, "alignment_panel") and self.alignment_panel.is_wizard_running():
+            self.alignment_panel.stop_wizard_if_running()
         if self._live_running and self._worker is not None and self._worker.isRunning():
             try:
                 self._worker.sig_frame_acquired.disconnect(self._on_frame_acquired)

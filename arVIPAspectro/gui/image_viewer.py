@@ -32,6 +32,7 @@ class ImageViewerWidget(QtWidgets.QWidget):
         self._dual_bf_widgets: Optional[Dict[str, Any]] = None
         self._te_widgets: Optional[Dict[str, Any]] = None
         self._te_fit_widgets: Optional[Dict[str, Any]] = None
+        self._align_last_lens_widgets: Optional[Dict[str, Any]] = None
         self._dual_ref_img: Optional[np.ndarray] = None
         self._dual_ref_title: str = "Reference"
         self._dual_live_img: Optional[np.ndarray] = None
@@ -253,6 +254,7 @@ class ImageViewerWidget(QtWidgets.QWidget):
         self._dual_bf_widgets = None
         self._te_widgets = None
         self._te_fit_widgets = None
+        self._align_last_lens_widgets = None
         self._single_scalebar_items = []
         self._pg_plot = None
         self._pg_img_item = None
@@ -1103,6 +1105,225 @@ class ImageViewerWidget(QtWidgets.QWidget):
         self.lbl_stats.setText(
             f"Time Evolution Fit: {t_arr.size} pt(s)  |  t = {t_arr[-1]:.1f} s  |  {m_str}  |  {s0_str}"
         )
+
+    # ==========================================================================
+    # Alignment View: Last Lens Alignment (2D HWHM Map, Histogram & Median vs Time)
+    # ==========================================================================
+
+    def _build_alignment_last_lens_plots(self, det_shape: Tuple[int, int] = (2048, 2048)):
+        """Creates the persistent 3-panel layout for Last Lens Alignment (2D HWHM Map | Histogram / Median(t))."""
+        self._clear_pg_grid()
+        self._view_mode = "alignment_last_lens"
+        self._in_diagnostic_view = True
+        self._last_live_map_state = None
+        self.map_bar_widget.setVisible(False)
+
+        det_h, det_w = int(det_shape[0]), int(det_shape[1])
+
+        # Left (rowspan=2): 2D Detector HWHM scatter map + colorbar
+        sub_map = self._pg_widget.addLayout(row=0, col=0, rowspan=2)
+        p_map = sub_map.addPlot(row=0, col=0)
+        p_map.invertY(True)
+        p_map.setAspectLocked(True)
+        self._style_dark_plot(
+            p_map,
+            title="Laser Line HWHM on Detector",
+            xlabel="Detector X (px)",
+            ylabel="Detector Y (px)",
+            grid=True,
+        )
+        scatter = pg.ScatterPlotItem(size=5, pen=None)
+        p_map.addItem(scatter)
+        cb_map = pg.ColorBarItem(
+            values=(0.0, 1.0),
+            colorMap=pg_helpers.get_pg_colormap("viridis"),
+            label="HWHM (GHz)",
+            interactive=False,
+            width=14,
+        )
+        cb_map.axis.setTextPen(pg.mkPen("#cfd8dc"))
+        sub_map.addItem(cb_map, row=0, col=1)
+
+        xr = (-0.5, float(det_w) - 0.5)
+        yr = (-0.5, float(det_h) - 0.5)
+        p_map.setRange(xRange=xr, yRange=yr, padding=0.02)
+        QtCore.QTimer.singleShot(
+            0, lambda p_=p_map, xr_=xr, yr_=yr: p_.setRange(xRange=xr_, yRange=yr_, padding=0.02)
+        )
+
+        # Top-Right: HWHM Distribution Histogram + live Median marker
+        p_hist = self._pg_widget.addPlot(row=0, col=1)
+        self._style_dark_plot(
+            p_hist,
+            title="HWHM Distribution",
+            xlabel="HWHM (GHz)",
+            ylabel="Count",
+            grid=True,
+        )
+        bar_hist = pg.BarGraphItem(
+            x=[], height=[], width=0.01,
+            brush=pg.mkBrush(41, 182, 246, 180),
+            pen=pg.mkPen("#81d4fa", width=0.8),
+        )
+        p_hist.addItem(bar_hist)
+        med_line = pg.InfiniteLine(
+            pos=0.0,
+            angle=90,
+            pen=pg.mkPen("#ffca28", width=2.2, style=QtCore.Qt.DashLine),
+            label="Median",
+            labelOpts={"position": 0.92, "color": "#ffca28", "fill": (20, 20, 20, 180)},
+        )
+        med_line.setVisible(False)
+        p_hist.addItem(med_line)
+
+        # Bottom-Right: Median HWHM vs Time
+        p_trend = self._pg_widget.addPlot(row=1, col=1)
+        self._style_dark_plot(
+            p_trend,
+            title="Median HWHM Evolution",
+            xlabel="Time (s)",
+            ylabel="Median HWHM (GHz)",
+            grid=True,
+        )
+        curve_med = p_trend.plot(
+            [], [],
+            pen=pg.mkPen("#ffca28", width=2.0),
+            symbol="o",
+            symbolSize=5,
+            symbolBrush=pg.mkBrush("#ffca28"),
+            symbolPen=None,
+        )
+        best_line = pg.InfiniteLine(
+            pos=0.0,
+            angle=0,
+            pen=pg.mkPen("#66bb6a", width=1.4, style=QtCore.Qt.DotLine),
+            label="Best",
+            labelOpts={"position": 0.12, "color": "#66bb6a", "fill": (20, 20, 20, 180)},
+        )
+        best_line.setVisible(False)
+        p_trend.addItem(best_line)
+
+        self._align_last_lens_widgets = {
+            "det_shape": (det_h, det_w),
+            "p_map": p_map,
+            "scatter": scatter,
+            "cb_map": cb_map,
+            "p_hist": p_hist,
+            "bar_hist": bar_hist,
+            "med_line": med_line,
+            "p_trend": p_trend,
+            "curve_med": curve_med,
+            "best_line": best_line,
+        }
+        self._hover_plots = [
+            {"plot": p_map, "data": None, "unit": "GHz", "origin": "upper", "extent": None},
+            {"plot": p_hist, "data": None, "unit": "GHz", "origin": "lower", "extent": None},
+            {"plot": p_trend, "data": None, "unit": "GHz", "origin": "lower", "extent": None},
+        ]
+
+    def update_alignment_last_lens_view(
+        self,
+        res: Dict[str, Any],
+        time_s: np.ndarray,
+        median_hwhm: np.ndarray,
+    ):
+        """Updates the 3-panel Last Lens Alignment view in place for real-time feedback."""
+        det_shape = tuple(res.get("detector_shape", (2048, 2048)))
+        if (
+            self._view_mode != "alignment_last_lens"
+            or self._align_last_lens_widgets is None
+            or self._align_last_lens_widgets.get("det_shape") != det_shape
+        ):
+            self._build_alignment_last_lens_plots(det_shape)
+
+        w = self._align_last_lens_widgets
+        x_px = np.asarray(res.get("x_px", []), dtype=np.float64)
+        y_px = np.asarray(res.get("y_px", []), dtype=np.float64)
+        hwhm = np.asarray(res.get("hwhm_ghz", []), dtype=np.float64)
+        med = float(res.get("median_hwhm_ghz", float("nan")))
+        iqr = float(res.get("iqr_hwhm_ghz", float("nan")))
+        bin_y = int(res.get("bin_y", 16))
+
+        # 1. Update 2D detector scatter map
+        if hwhm.size > 0:
+            vmin = float(np.percentile(hwhm, 2.0))
+            vmax = float(np.percentile(hwhm, 98.0))
+            if vmax <= vmin:
+                vmin = max(0.0, float(np.min(hwhm)) - 0.02)
+                vmax = float(np.max(hwhm)) + 0.02
+            lut = pg_helpers.get_lut("viridis")
+            norm = np.clip((hwhm - vmin) / max(vmax - vmin, 1e-12), 0.0, 1.0)
+            idx = (norm * (len(lut) - 1)).astype(np.int32)
+            rgba = lut[idx].copy()
+            rgba[:, 3] = 230
+            brushes = [pg.mkBrush(int(r), int(g), int(b), int(a)) for r, g, b, a in rgba]
+            w["scatter"].setData(x=x_px, y=y_px, brush=brushes, size=5)
+            w["cb_map"].setLevels((vmin, vmax))
+            w["p_map"].setTitle(
+                f"Laser Line HWHM on Detector (bin_y={bin_y} px, {hwhm.size} peaks)",
+                color="#e0e0e0",
+                size="10pt",
+            )
+        else:
+            w["scatter"].setData(x=[], y=[])
+            w["p_map"].setTitle(
+                f"Laser Line HWHM on Detector (no peaks detected, bin_y={bin_y} px)",
+                color="#e0e0e0",
+                size="10pt",
+            )
+
+        # 2. Update Histogram + Median line
+        if hwhm.size >= 2:
+            lo_h = float(np.percentile(hwhm, 1.0))
+            hi_h = float(np.percentile(hwhm, 99.0))
+            if hi_h <= lo_h:
+                lo_h = max(0.0, float(np.min(hwhm)) - 0.02)
+                hi_h = float(np.max(hwhm)) + 0.02
+            n_bins = min(40, max(10, int(np.sqrt(hwhm.size))))
+            counts, edges = np.histogram(hwhm, bins=n_bins, range=(lo_h, hi_h))
+            centers = 0.5 * (edges[:-1] + edges[1:])
+            width = float(edges[1] - edges[0]) * 0.9 if len(edges) >= 2 else 0.01
+            w["bar_hist"].setOpts(x=centers, height=counts, width=width)
+            w["med_line"].setPos(med)
+            w["med_line"].label.setFormat(f"Median: {med * 1e3:.1f} MHz")
+            w["med_line"].setVisible(np.isfinite(med))
+            w["p_hist"].setTitle(
+                f"HWHM Distribution — Median: {med:.4f} GHz ({med * 1e3:.1f} MHz), IQR: {iqr * 1e3:.1f} MHz",
+                color="#e0e0e0",
+                size="10pt",
+            )
+        else:
+            w["bar_hist"].setOpts(x=[], height=[], width=0.01)
+            w["med_line"].setVisible(False)
+
+        # 3. Update Median HWHM vs Time curve
+        t_arr = np.asarray(time_s, dtype=np.float64).ravel()
+        m_arr = np.asarray(median_hwhm, dtype=np.float64).ravel()
+        valid = np.isfinite(t_arr) & np.isfinite(m_arr)
+        if np.any(valid):
+            tv = t_arr[valid]
+            mv = m_arr[valid]
+            w["curve_med"].setData(tv, mv)
+            best_val = float(np.min(mv))
+            w["best_line"].setPos(best_val)
+            w["best_line"].label.setFormat(f"Best: {best_val * 1e3:.1f} MHz")
+            w["best_line"].setVisible(True)
+            w["p_trend"].setTitle(
+                f"Median HWHM vs Time (Latest: {mv[-1] * 1e3:.1f} MHz, Best: {best_val * 1e3:.1f} MHz)",
+                color="#e0e0e0",
+                size="10pt",
+            )
+        else:
+            w["curve_med"].setData([], [])
+            w["best_line"].setVisible(False)
+
+        if np.isfinite(med):
+            self.lbl_stats.setText(
+                f"Last Lens Alignment: Median HWHM = {med:.4f} GHz ({med * 1e3:.1f} MHz)  |  "
+                f"IQR = {iqr * 1e3:.1f} MHz  |  {hwhm.size} peaks (bin_y={bin_y} px)"
+            )
+        else:
+            self.lbl_stats.setText(f"Last Lens Alignment: No peaks detected (bin_y={bin_y} px)")
 
     # ==========================================================================
     # Single Point Anisotropy View: 2x2 Detector-Sensor Maps (Calib & Sample)
