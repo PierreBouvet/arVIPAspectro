@@ -234,7 +234,7 @@ class _AlignmentSnapWorker(QtCore.QThread):
             self.sig_log.emit(
                 f"Alignment: Capturing {self.role} ({self.exposure_ms:.2f} ms, avg {self.n_avg})..."
             )
-            self.camera.set_exposure_time(self.exposure_ms * 1e-3)
+            self.camera.set_exposure(self.exposure_ms * 1e-3)
             self.camera.set_frame_averaging(self.n_avg)
             frame = self.camera.snap_frame(n_frames=self.n_avg)
             st = self.camera.get_status()
@@ -489,7 +489,7 @@ class _LastLensWizardWorker(QtCore.QThread):
             self.camera.set_frame_averaging(1)
             while not self._stop_flag:
                 if self._exposure_dirty:
-                    self.camera.set_exposure_time(self._exposure_ms * 1e-3)
+                    self.camera.set_exposure(self._exposure_ms * 1e-3)
                     self._exposure_dirty = False
 
                 frame = self.camera.snap_frame(n_frames=1, log_acquisition=False)
