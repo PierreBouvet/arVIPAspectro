@@ -83,18 +83,20 @@ def compute_laser_hwhm_map(
     frame: np.ndarray,
     freq_map: np.ndarray,
     bin_y: int = 16,
+    n_peaks_per_order: int = 15,
     fsr_ghz: Optional[float] = None,
     min_peak_distance: int = 30,
 ) -> Dict[str, Any]:
     """
     Computes laser-line Half-Width at Half-Maximum (HWHM, in GHz) across the detector
-    on a vertically binned image (`bin_y` rows averaged, horizontal binning = 1).
+    at `n_peaks_per_order` equi-distant vertical positions, vertically binning `bin_y` rows
+    around each position (horizontal binning = 1 for maximal frequency dispersion).
 
     Returns a dictionary containing:
       - `x_px`, `y_px`, `hwhm_ghz`: 1D float64 arrays for every valid detected laser peak
       - `median_hwhm_ghz`, `iqr_hwhm_ghz`, `n_peaks`
       - `detector_shape`: `(H, W)` of the input frame
-      - `bin_y`: vertical binning used
+      - `bin_y`, `n_peaks_per_order`
     """
     img = np.asarray(frame, dtype=np.float64)
     fmap = np.asarray(freq_map, dtype=np.float64)
@@ -113,13 +115,17 @@ def compute_laser_hwhm_map(
             )
 
     by = max(1, min(int(bin_y), h))
-    n_bins = h // by
-    h_use = n_bins * by
+    n_pos = max(1, int(n_peaks_per_order))
+    half_lo = by // 2
+    half_hi = by - half_lo
 
-    # Vertical binning only (horizontal axis untouched for maximal frequency dispersion)
-    img_bin = img[:h_use, :].reshape(n_bins, by, w).mean(axis=1)
-    freq_bin = fmap[:h_use, :].reshape(n_bins, by, w).mean(axis=1)
-    y_centers = np.arange(n_bins, dtype=np.float64) * by + 0.5 * (by - 1)
+    # Select n equi-distant vertical positions and bin `by` rows around each position
+    if n_pos == 1:
+        y_targets = np.array([h // 2], dtype=np.int64)
+    else:
+        y_start = half_lo
+        y_end = max(y_start, h - half_hi)
+        y_targets = np.unique(np.round(np.linspace(y_start, y_end, n_pos)).astype(np.int64))
 
     max_hwhm = 0.45 * float(fsr_ghz) if (fsr_ghz is not None and fsr_ghz > 0) else 8.0
     min_dist = max(10, min(int(min_peak_distance), w // 6))
@@ -129,9 +135,14 @@ def compute_laser_hwhm_map(
     ys: List[float] = []
     hwhms: List[float] = []
 
-    for r in range(n_bins):
-        row = img_bin[r]
-        f_row = freq_bin[r]
+    for yc_int in y_targets:
+        y0 = max(0, int(yc_int) - half_lo)
+        y1 = min(h, y0 + by)
+        if y1 <= y0:
+            continue
+        row = img[y0:y1, :].mean(axis=0)
+        f_row = fmap[y0:y1, :].mean(axis=0)
+        yc = 0.5 * (y0 + y1 - 1)
 
         base = float(np.percentile(row, 15.0))
         row_sub = row - base
@@ -147,7 +158,6 @@ def compute_laser_hwhm_map(
         if peaks.size == 0:
             continue
 
-        yc = float(y_centers[r])
         for p in peaks:
             h_pk = float(row_sub[p])
             if h_pk <= 0.0:
@@ -205,6 +215,7 @@ def compute_laser_hwhm_map(
         "n_peaks": int(w_arr.size),
         "detector_shape": (h, w),
         "bin_y": by,
+        "n_peaks_per_order": n_pos,
     }
 
 
@@ -461,6 +472,7 @@ class _LastLensWizardWorker(QtCore.QThread):
         fsr_ghz: Optional[float],
         exposure_ms: float,
         bin_y: int,
+        n_peaks_per_order: int = 15,
         parent=None,
     ):
         super().__init__(parent)
@@ -469,15 +481,23 @@ class _LastLensWizardWorker(QtCore.QThread):
         self.fsr_ghz = fsr_ghz
         self._exposure_ms = float(exposure_ms)
         self._bin_y = max(1, int(bin_y))
+        self._n_peaks_per_order = max(1, int(n_peaks_per_order))
         self._exposure_dirty = True
         self._stop_flag = False
 
-    def set_live_params(self, exposure_ms: Optional[float] = None, bin_y: Optional[int] = None):
+    def set_live_params(
+        self,
+        exposure_ms: Optional[float] = None,
+        bin_y: Optional[int] = None,
+        n_peaks_per_order: Optional[int] = None,
+    ):
         if exposure_ms is not None and abs(float(exposure_ms) - self._exposure_ms) > 1e-6:
             self._exposure_ms = float(exposure_ms)
             self._exposure_dirty = True
         if bin_y is not None:
             self._bin_y = max(1, int(bin_y))
+        if n_peaks_per_order is not None:
+            self._n_peaks_per_order = max(1, int(n_peaks_per_order))
 
     def request_stop(self):
         self._stop_flag = True
@@ -500,6 +520,7 @@ class _LastLensWizardWorker(QtCore.QThread):
                     frame=frame,
                     freq_map=self.freq_map,
                     bin_y=self._bin_y,
+                    n_peaks_per_order=self._n_peaks_per_order,
                     fsr_ghz=self.fsr_ghz,
                 )
                 elapsed_s = time.monotonic() - t0
@@ -674,17 +695,30 @@ class AlignmentWidget(QtWidgets.QWidget):
         self.spin_bin_y.setValue(16)
         self.spin_bin_y.setSuffix(" px")
         self.spin_bin_y.setToolTip(
-            "Number of rows averaged vertically before measuring laser line HWHM "
+            "Number of rows averaged vertically around each selected position "
             "(horizontal binning is fixed at 1 px to preserve full frequency dispersion)."
         )
         self.spin_bin_y.valueChanged.connect(self._on_live_param_changed)
         param_row.addWidget(self.spin_bin_y)
-
-        lbl_hbin = QtWidgets.QLabel("(H bin = 1)")
-        lbl_hbin.setStyleSheet("font-size: 11px; color: #546e7a;")
-        param_row.addWidget(lbl_hbin)
         param_row.addStretch()
         layout.addLayout(param_row)
+
+        peaks_row = QtWidgets.QHBoxLayout()
+        peaks_row.addWidget(QtWidgets.QLabel("Peaks / order:"))
+        self.spin_n_peaks_per_order = QtWidgets.QSpinBox()
+        self.spin_n_peaks_per_order.setRange(1, 256)
+        self.spin_n_peaks_per_order.setValue(15)
+        self.spin_n_peaks_per_order.setToolTip(
+            "Number of equi-distant vertical positions fitted per VIPA order across the detector."
+        )
+        self.spin_n_peaks_per_order.valueChanged.connect(self._on_live_param_changed)
+        peaks_row.addWidget(self.spin_n_peaks_per_order)
+
+        lbl_hbin = QtWidgets.QLabel("(H bin = 1 px)")
+        lbl_hbin.setStyleSheet("font-size: 11px; color: #546e7a;")
+        peaks_row.addWidget(lbl_hbin)
+        peaks_row.addStretch()
+        layout.addLayout(peaks_row)
 
         wiz_row = QtWidgets.QHBoxLayout()
         self.btn_wizard = QtWidgets.QPushButton("▶ Wizard")
@@ -834,6 +868,7 @@ class AlignmentWidget(QtWidgets.QWidget):
             fsr_ghz=self._rb_res.get("FSR_cal"),
             exposure_ms=self.spin_wiz_exp.value(),
             bin_y=self.spin_bin_y.value(),
+            n_peaks_per_order=self.spin_n_peaks_per_order.value(),
             parent=self,
         )
         self._wizard_worker.sig_log.connect(self.sig_log.emit)
@@ -888,6 +923,7 @@ class AlignmentWidget(QtWidgets.QWidget):
             self._wizard_worker.set_live_params(
                 exposure_ms=self.spin_wiz_exp.value(),
                 bin_y=self.spin_bin_y.value(),
+                n_peaks_per_order=self.spin_n_peaks_per_order.value(),
             )
 
     def _on_reset_history(self):

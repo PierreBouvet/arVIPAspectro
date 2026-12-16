@@ -1251,16 +1251,16 @@ class ImageViewerWidget(QtWidgets.QWidget):
             if vmax <= vmin:
                 vmin = max(0.0, float(np.min(hwhm)) - 0.02)
                 vmax = float(np.max(hwhm)) + 0.02
-            lut = pg_helpers.get_lut("viridis")
-            norm = np.clip((hwhm - vmin) / max(vmax - vmin, 1e-12), 0.0, 1.0)
-            idx = (norm * (len(lut) - 1)).astype(np.int32)
-            rgba = lut[idx].copy()
-            rgba[:, 3] = 230
-            brushes = [pg.mkBrush(int(r), int(g), int(b), int(a)) for r, g, b, a in rgba]
-            w["scatter"].setData(x=x_px, y=y_px, brush=brushes, size=5)
-            w["cb_map"].setLevels((vmin, vmax))
+            brushes, lo, hi, _ = pg_helpers.scatter_brushes(
+                hwhm, "viridis", vmin=vmin, vmax=vmax, alpha=230
+            )
+            pt_size = 7 if hwhm.size <= 300 else 5
+            w["scatter"].setData(x=x_px, y=y_px, brush=brushes, size=pt_size)
+            w["cb_map"].setLevels((lo, hi))
+            n_per_ord = res.get("n_peaks_per_order")
+            ord_str = f", {n_per_ord}/order" if n_per_ord is not None else ""
             w["p_map"].setTitle(
-                f"Laser Line HWHM on Detector (bin_y={bin_y} px, {hwhm.size} peaks)",
+                f"Laser Line HWHM on Detector (bin_y={bin_y} px{ord_str}, {hwhm.size} peaks)",
                 color="#e0e0e0",
                 size="10pt",
             )
